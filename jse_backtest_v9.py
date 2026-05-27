@@ -324,14 +324,19 @@ class Strategy:
         multiplier[ratio < 0.95] = 0.0   # more than 5% below SMA → cash
         return multiplier
 
-    def compute_signals(self) -> pd.DataFrame:
+    def compute_signals(self) -> tuple[pd.DataFrame, pd.Series]:
         """
         Combine momentum score, MA trend filter, and market regime into a
         final signal matrix.
 
         Returns:
-            DataFrame of shape (dates, tickers) where 0 = no position and
-            positive values indicate long signals for top-N stocks.
+            Tuple of:
+                - signals:            DataFrame (dates × tickers), 0 = no position,
+                                      positive = long signal for top-N stocks.
+                                      Regime cash/half-exposure is NOT baked in here
+                                      so it can be applied correctly to final weights.
+                - regime_multiplier:  Series of 1.0 / 0.5 / 0.0 per date, used by
+                                      Portfolio.compute_target_weights to scale exposure.
         """
         momentum_score = self._compute_momentum_scores()
         ma_binary = self._compute_ma_filter()
@@ -372,7 +377,10 @@ class Strategy:
         # rebalance periods. This eliminates "one-week wonders" — stocks that
         # spike into the top-5 for a single period then immediately reverse.
         # Existing held positions (already in portfolio) are not affected.
-        persistence = self.config.signal_persistence
+        #
+        # NOTE: window = persistence × rebalance_freq so "2 periods" means
+        # 2 full monthly cycles (42 days), not just 2 consecutive trading days.
+        persistence = self.config.signal_persistence * self.config.rebalance_freq
         # Rolling min over persistence window: 1.0 only if in buy zone all periods
         persistent_buy = (buy_signal
                           .rolling(window=persistence, min_periods=persistence)
@@ -383,16 +391,16 @@ class Strategy:
         combined_entry = (persistent_buy > 0) | ((sticky > 0) & (hold_signal > 0))
         final_signal = combined.where(combined_entry, other=0.0)
 
-        # Apply regime multiplier: scales all signals by 1.0, 0.5, or 0.0
-        # depending on how far the benchmark is from its 200d SMA.
-        # Three states: full exposure, half exposure, or cash.
+        # Regime multiplier is returned separately so Portfolio can apply it
+        # to final weights rather than signals. Applying to signals has no effect
+        # because compute_target_weights converts signals to a binary gate (> 0),
+        # discarding magnitude — the 0.5 amber state was previously a silent no-op.
         regime_multiplier = self._compute_regime_filter()
-        final_signal = final_signal.mul(regime_multiplier, axis=0)
 
         warmup = max(self.config.momentum_lookback, self.config.slow_ma, self.config.regime_ma)
         final_signal.iloc[:warmup] = 0.0
 
-        return final_signal
+        return final_signal, regime_multiplier
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -534,6 +542,7 @@ class Portfolio:
         self,
         signals: pd.DataFrame,
         sentiment_scores: dict[str, float],
+        regime_multiplier: Optional[pd.Series] = None,
     ) -> pd.DataFrame:
         """
         Produce a DataFrame of target portfolio weights on rebalance dates.
@@ -544,10 +553,15 @@ class Portfolio:
             3. Adjust by sentiment
             4. Clip to max_position_pct
             5. Normalise so total long exposure ≤ 100%
+            6. Apply regime multiplier (1.0 / 0.5 / 0.0) to final weights
+               so the 3-state filter actually scales exposure, not just the signal.
 
         Args:
-            signals:          Signal DataFrame from Strategy.compute_signals()
-            sentiment_scores: Dict of ticker → sentiment score in [-1, +1]
+            signals:            Signal DataFrame from Strategy.compute_signals()
+            sentiment_scores:   Dict of ticker → sentiment score in [-1, +1]
+            regime_multiplier:  Series of 1.0 / 0.5 / 0.0 from Strategy.
+                                Applied to final weights so amber state truly
+                                halves exposure rather than being a no-op.
 
         Returns:
             DataFrame of weights aligned to prices index, only populated on
@@ -579,6 +593,14 @@ class Portfolio:
         # Normalise: if total weight > 100%, scale down proportionally
         row_sum = long_only.sum(axis=1).replace(0, np.nan)
         normalised = long_only.div(row_sum.clip(lower=1.0), axis=0).fillna(0.0)
+
+        # Apply regime multiplier to final weights — this is the correct place.
+        # Applying it to signals earlier (in Strategy) had no effect because
+        # compute_target_weights converted signals to a binary gate (> 0),
+        # discarding magnitude. Here, multiplying by 0.5 actually halves exposure.
+        if regime_multiplier is not None:
+            rm = regime_multiplier.reindex(normalised.index).ffill().fillna(1.0)
+            normalised = normalised.mul(rm, axis=0)
 
         return normalised
 
@@ -844,8 +866,8 @@ class PerformanceAnalytics:
         for key, (label, fmt) in fmt_map.items():
             s_val = metrics["strategy"].get(key, "N/A")
             b_val = metrics["benchmark"].get(key, "N/A")
-            s_str = fmt.format(s_val) if isinstance(s_val, (int, float)) else str(s_val)
-            b_str = fmt.format(b_val) if isinstance(b_val, (int, float)) else str(b_val)
+            s_str = fmt.format(s_val) if isinstance(s_val, (int, float)) else (s_val.strftime("%Y-%m-%d") if hasattr(s_val, "strftime") else str(s_val))
+            b_str = fmt.format(b_val) if isinstance(b_val, (int, float)) else (b_val.strftime("%Y-%m-%d") if hasattr(b_val, "strftime") else str(b_val))
             print(f"{label:<30} {s_str:>15} {b_str:>15}")
 
         print("═" * 62 + "\n")
@@ -1033,8 +1055,7 @@ def run_backtest(config: Optional[Config] = None) -> dict:
 
     # ── Step 2: Signals ─────────────────────────────────────────────────────
     strategy = Strategy(config, dh)
-    signals = strategy.compute_signals()
-    regime_mult = strategy._compute_regime_filter()
+    signals, regime_mult = strategy.compute_signals()
     full_cash = int((regime_mult == 0.0).sum())
     half_cash = int((regime_mult == 0.5).sum())
     logger.info(
@@ -1050,7 +1071,7 @@ def run_backtest(config: Optional[Config] = None) -> dict:
 
     # ── Step 4: Portfolio weights ────────────────────────────────────────────
     portfolio = Portfolio(config, dh)
-    raw_weights = portfolio.compute_target_weights(signals, sentiment_scores)
+    raw_weights = portfolio.compute_target_weights(signals, sentiment_scores, regime_mult)
 
     # Apply rebalance schedule: only update weights on rebalance dates
     rebalance_mask = pd.Series(False, index=raw_weights.index)

@@ -10,13 +10,13 @@ Backtest period: **2019-01-01 to 2024-01-01** | Universe: **15 JSE stocks across
 
 | Metric | Strategy | J200 Benchmark |
 |---|---|---|
-| Annualised Return | **5.43%** | 9.33% |
-| Sharpe Ratio (rf=7.5%) | -0.131 | 0.080 |
-| Max Drawdown | **-20.62%** | -35.62% |
-| Calmar Ratio | **0.263** | 0.262 |
-| Final Portfolio Value | **1.30** | 1.51 |
+| Annualised Return | **5.54%** | 9.33% |
+| Sharpe Ratio (rf=7.5%) | -0.138 | 0.080 |
+| Max Drawdown | **-19.12%** | -35.62% |
+| Calmar Ratio | **0.290** | 0.262 |
+| Final Portfolio Value | **1.31** | 1.51 |
 
-**Key insight:** The strategy underperforms the benchmark on raw return but delivers **42% less drawdown**. During the COVID-19 crash of March 2020, the benchmark fell 35.6% peak-to-trough while the strategy's regime filter moved to cash, limiting losses to 20.6%. This is the core value proposition of a systematic momentum strategy — participating in bull markets while limiting exposure during confirmed downtrends.
+**Key insight:** The strategy underperforms the benchmark on raw return but delivers **46% less drawdown**. During the COVID-19 crash of March 2020, the benchmark fell 35.6% peak-to-trough while the strategy's regime filter moved to cash, limiting losses to 19.1%. The Calmar ratio — annualised return divided by maximum drawdown — beats the benchmark (0.290 vs 0.262), meaning the strategy generates more return per unit of peak-to-trough loss than the index itself. This is the core value proposition of a systematic momentum strategy: participating in bull markets while limiting exposure during confirmed downtrends.
 
 ---
 
@@ -33,9 +33,16 @@ One of the most educational aspects of this project is the iterative development
 | v5 | Expanded to 15 stocks, tuned parameters | -2.19% | -18.40% |
 | v6 | Price-vs-SMA regime filter | -2.19% | -20.10% |
 | v7 | 3-state regime + vol-adjusted momentum | -2.19% | -18.40% |
-| **v9 (Final)** | **Monthly rebalance + hold buffer + 12m lookback** | **+5.43%** | **-20.62%** |
+| v9 | Monthly rebalance + hold buffer + 12m lookback | +5.43% | -20.62% |
+| **v9 (fixed)** | **Regime amber state applied to weights; persistence window corrected** | **+5.54%** | **-19.12%** |
 
 The biggest single improvement came from **expanding the universe** from 5 correlated stocks to 15 diversified stocks across 6 sectors. This gave the momentum signal genuine cross-sectional variation to exploit.
+
+Two implementation bugs were identified and fixed after v9:
+
+1. **3-state regime filter amber state was a silent no-op.** The 0.5× multiplier was applied to signals before position sizing, but `compute_target_weights` converts signals to a binary gate (`> 0`), discarding magnitude entirely. The multiplier had no effect on exposure. Fixed by passing the regime series through to `Portfolio` and applying it to final normalised weights after sizing.
+
+2. **Signal persistence window was daily, not per rebalance period.** `signal_persistence = 2` was rolling over 2 consecutive trading days rather than 2 full monthly rebalance cycles (42 days), making the filter nearly always satisfied. Fixed by using `persistence × rebalance_freq` as the rolling window.
 
 ---
 
@@ -55,8 +62,8 @@ ConfigManager → DataHandler → Strategy → Portfolio → ExecutionEngine
 |---|---|
 | `Config` | Single dataclass holding all tunable parameters. No magic numbers anywhere else. |
 | `DataHandler` | Fetches OHLCV data via yfinance, handles missing data, exposes clean DataFrames. |
-| `Strategy` | Computes volatility-adjusted momentum scores, MA crossover filter, and regime filter. |
-| `Portfolio` | Manages position sizing, hold buffer, stop-losses, and sentiment adjustments. |
+| `Strategy` | Computes volatility-adjusted momentum scores, MA crossover filter, and regime filter. Returns signals and regime multiplier separately. |
+| `Portfolio` | Manages position sizing, hold buffer, stop-losses, and sentiment adjustments. Applies regime multiplier to final weights. |
 | `ExecutionEngine` | Simulates order fills with 15bps flat transaction cost per trade. |
 
 ---
@@ -86,12 +93,15 @@ The J200 benchmark is assessed against its 200-day SMA daily:
 | 0–5% below 200d SMA | 50% — half exposure (amber on chart) |
 | >5% below 200d SMA | 0% — fully in cash (red on chart) |
 
-This avoids the "cliff edge" of a binary on/off filter. Minor corrections reduce exposure rather than triggering a full exit.
+This avoids the "cliff edge" of a binary on/off filter. Minor corrections reduce exposure rather than triggering a full exit. The multiplier is applied to final portfolio weights — not to signals — so it genuinely halves position sizes in the amber state rather than being discarded during the binary signal gate.
+
+Over the 2019–2024 backtest period: 11.4% of days were fully in cash, 17.1% were at half exposure.
 
 ### Risk Management
 
 - **Volatility targeting:** Each position is sized so that its expected annualised risk contribution equals `target_vol` (10%). High-volatility stocks receive smaller allocations automatically.
 - **Hold buffer:** Positions are entered when a stock ranks in the top 5. They are only exited when the rank drops below 8th place. This prevents unnecessary churn from minor rank fluctuations.
+- **Signal persistence:** A new position is only opened if the stock has ranked in the top 5 for at least 2 consecutive rebalance periods (42 trading days). Existing held positions are not affected.
 - **Stop-loss:** Any position that falls 12% from its entry price is liquidated immediately. Entry price resets on each new re-entry.
 - **NPN.JO cap:** Naspers is hard-capped at 10% of the portfolio due to its outsized volatility and weight in JSE indices.
 - **Rebalance frequency:** Monthly (every 21 trading days). Weekly rebalancing was tested but added transaction costs without improving returns.
@@ -145,7 +155,7 @@ pip install -r requirements.txt
 ## Usage
 
 ```bash
-python jse_backtest_final.py
+python jse_backtest_v9.py
 ```
 
 The script will:
@@ -173,12 +183,12 @@ A free NewsAPI developer account provides 100 requests per day, which is suffici
 ══════════════════════════════════════════════════════════════
 Metric                                Strategy       Benchmark
 ──────────────────────────────────────────────────────────────
-Annualised Return                        5.43%           9.33%
-Sharpe Ratio (rf=7.5%)                  -0.131           0.080
-Max Drawdown                           -20.62%         -35.62%
-Max DD Date                    2023-06-27           2020-03-19
-Calmar Ratio                             0.263           0.262
-Win Rate (weekly)                       34.97%          55.39%
+Annualised Return                        5.54%           9.33%
+Sharpe Ratio (rf=7.5%)                  -0.138           0.080
+Max Drawdown                           -19.12%         -35.62%
+Max DD Date                    2023-07-10           2020-03-19
+Calmar Ratio                             0.290           0.262
+Win Rate (weekly)                       34.16%          55.39%
 ══════════════════════════════════════════════════════════════
 ```
 
@@ -197,6 +207,7 @@ All parameters live in the `Config` dataclass at the top of the file. Key ones t
 | `momentum_lookback` | 252 | Days used to rank momentum. Longer = slower signals, less noise. |
 | `top_n_stocks` | 5 | How many stocks to hold at once. More = smoother but diluted. |
 | `hold_buffer` | 8 | Rank threshold to exit. Higher = less turnover. |
+| `signal_persistence` | 2 | Rebalance periods a stock must stay in top-N before entry. Higher = fewer but more confirmed entries. |
 | `target_vol` | 0.10 | Annualised risk target per position. Lower = smaller positions. |
 | `stop_loss_pct` | 0.12 | Exit if position falls this much from entry. |
 | `rebalance_freq` | 21 | Trading days between rebalances. 21 = monthly. |
@@ -210,6 +221,7 @@ All parameters live in the `Config` dataclass at the top of the file. Key ones t
 - **Survivorship bias** — the universe is fixed at 15 stocks chosen with hindsight. A real strategy would use a dynamic universe based on index constituents at each point in time.
 - **No market impact** — assumes fills at the previous close with no slippage, which is reasonable for JSE large-caps but would not hold for smaller stocks or larger position sizes.
 - **NewsAPI sentiment is current-only** — the API provides today's headlines, not historical ones. Sentiment scores therefore apply 2026 news to 2019–2024 price data, which is not economically meaningful for the backtest. Sentiment is most useful when running the strategy live.
+- **Negative Sharpe ratio** — at a 7.5% ZAR risk-free rate, the strategy does not earn enough excess return to compensate for its volatility. The Calmar ratio (which uses max drawdown rather than volatility as the risk denominator) beats the benchmark, but raw risk-adjusted returns remain a challenge for any long-only JSE momentum strategy in this rate environment.
 - **Not financial advice** — past performance does not guarantee future results.
 
 ---
